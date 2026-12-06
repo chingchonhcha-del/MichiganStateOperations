@@ -1,6 +1,8 @@
 
 require('dotenv').config();
 
+const http = require('node:http');
+
 const {
   Client,
   GatewayIntentBits,
@@ -20,6 +22,10 @@ const {
   Routes,
 } = require('discord.js');
 
+const E = process.env;
+const PREFIX = '!';
+const V2 = MessageFlags.IsComponentsV2;
+
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -29,10 +35,6 @@ const client = new Client({
   ],
   partials: [Partials.Channel, Partials.Message],
 });
-
-const E = process.env;
-const PREFIX = '!';
-const V2 = MessageFlags.IsComponentsV2;
 
 const activeTickets = new Set();
 const sessionMessages = new Map();
@@ -62,11 +64,43 @@ const PLAYER_CAPACITY = 30;
 const QUEUE_CAPACITY = 30;
 
 // ==========================================
+// RENDER WEB SERVER
+// ==========================================
+
+const PORT = Number(process.env.PORT) || 10000;
+
+const webServer = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+
+    return res.end(JSON.stringify({
+      status: 'online',
+      bot: client.isReady() ? 'connected' : 'connecting',
+      server: 'Michigan State Roleplay',
+    }));
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+  });
+
+  res.end('Michigan State Roleplay Bot is running!');
+});
+
+webServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`HTTP server listening on port ${PORT}`);
+});
+
+// ==========================================
 // GENERAL HELPERS
 // ==========================================
 
 function isValidUrl(value) {
   if (!value) return false;
+
   try {
     const url = new URL(value);
     return url.protocol === 'https:' || url.protocol === 'http:';
@@ -93,7 +127,6 @@ async function replyV2(interaction, container, ephemeral = true) {
   if (interaction.deferred) {
     return interaction.editReply({
       components: [container],
-      flags: V2,
     });
   }
 
@@ -120,7 +153,9 @@ function createPanel(title, description, bannerUrl = '', extra = []) {
   );
 
   for (const component of extra) {
-    if (component) container.addActionRowComponents(component);
+    if (component) {
+      container.addActionRowComponents(component);
+    }
   }
 
   if (isValidUrl(E.FOOTER_IMAGE)) {
@@ -168,7 +203,7 @@ function safeText(value, maxLength = 1800) {
 
 async function getERLCData() {
   if (!E.ERLC_API_KEY) {
-    throw new Error('ERLC_API_KEY is missing from .env');
+    throw new Error('ERLC_API_KEY is missing from the environment.');
   }
 
   const response = await fetch(
@@ -201,12 +236,7 @@ function getQueue(data) {
 function playerName(player) {
   if (typeof player === 'string') return player;
 
-  return (
-    player.Player ||
-    player.Username ||
-    player.Name ||
-    'Unknown'
-  );
+  return player.Player || player.Username || player.Name || 'Unknown';
 }
 
 function queueName(item) {
@@ -240,7 +270,7 @@ function formatList(items, formatter, max = 20) {
 
 async function sendVerificationPanel(channel) {
   if (!isValidUrl(E.MELONLY_VERIFY_URL)) {
-    throw new Error('MELONLY_VERIFY_URL is missing or invalid in .env');
+    throw new Error('MELONLY_VERIFY_URL is missing or invalid in the environment.');
   }
 
   const verifyButton = new ButtonBuilder()
@@ -360,7 +390,7 @@ async function refreshAllSessionPanels() {
     try {
       const channel = await client.channels.fetch(saved.channelId);
 
-      if (!channel || !channel.isTextBased()) {
+      if (!channel || !channel.isTextBased() || !channel.messages) {
         sessionMessages.delete(messageId);
         continue;
       }
@@ -425,7 +455,10 @@ async function createTicket(interaction, type) {
   const config = TICKET_TYPES[type];
 
   if (!config || !config.category) {
-    return replyV2(interaction, errorMessage('This ticket category has not been configured.'));
+    return replyV2(
+      interaction,
+      errorMessage('This ticket category has not been configured.')
+    );
   }
 
   const key = `${interaction.guild.id}-${interaction.user.id}`;
@@ -440,23 +473,33 @@ async function createTicket(interaction, type) {
 
   if (existing) {
     activeTickets.add(key);
+
     return replyV2(
       interaction,
       errorMessage(`You already have an open ticket: ${existing}`)
     );
   }
 
-  const category = await interaction.guild.channels.fetch(config.category).catch(() => null);
+  const category = await interaction.guild.channels
+    .fetch(config.category)
+    .catch(() => null);
 
   if (!category || category.type !== ChannelType.GuildCategory) {
-    return replyV2(interaction, errorMessage('The configured ticket category does not exist.'));
+    return replyV2(
+      interaction,
+      errorMessage('The configured ticket category does not exist.')
+    );
   }
 
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  await interaction.deferReply({
+    flags: MessageFlags.Ephemeral | V2,
+  });
 
   const safeName =
-    interaction.user.username.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 20) ||
-    'member';
+    interaction.user.username
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .slice(0, 20) || 'member';
 
   const permissionOverwrites = [
     {
@@ -524,9 +567,10 @@ async function createTicket(interaction, type) {
     },
   });
 
-  await interaction.editReply({
-    content: `Your ticket has been created: ${channel}`,
-  });
+  await replyV2(
+    interaction,
+    successMessage(`Your ticket has been created: ${channel}`)
+  );
 }
 
 // ==========================================
@@ -574,19 +618,29 @@ function moderationCommands() {
     new SlashCommandBuilder()
       .setName('kick')
       .setDescription('Kick a member.')
-      .addUserOption(o => o.setName('user').setDescription('Member').setRequired(true))
-      .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
 
     new SlashCommandBuilder()
       .setName('ban')
       .setDescription('Ban a member.')
-      .addUserOption(o => o.setName('user').setDescription('Member').setRequired(true))
-      .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
 
     new SlashCommandBuilder()
       .setName('timeout')
       .setDescription('Timeout a member.')
-      .addUserOption(o => o.setName('user').setDescription('Member').setRequired(true))
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
       .addIntegerOption(o =>
         o.setName('minutes')
           .setDescription('Duration in minutes')
@@ -594,13 +648,19 @@ function moderationCommands() {
           .setMinValue(1)
           .setMaxValue(40320)
       )
-      .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
 
     new SlashCommandBuilder()
       .setName('warn')
       .setDescription('Warn a member.')
-      .addUserOption(o => o.setName('user').setDescription('Member').setRequired(true))
-      .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
 
     new SlashCommandBuilder()
       .setName('clear')
@@ -634,45 +694,68 @@ function recordPanel(title, intro, fields) {
 const commands = [
   ...moderationCommands(),
 
-  new SlashCommandBuilder().setName('ping').setDescription('Check the bot latency.'),
+  new SlashCommandBuilder()
+    .setName('ping')
+    .setDescription('Check the bot latency.'),
 
   new SlashCommandBuilder()
     .setName('userinfo')
     .setDescription('View information about a member.')
-    .addUserOption(o => o.setName('user').setDescription('Member to inspect')),
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member to inspect')
+    ),
 
   new SlashCommandBuilder()
     .setName('avatar')
     .setDescription('View a member avatar.')
-    .addUserOption(o => o.setName('user').setDescription('Member')),
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member')
+    ),
 
-  new SlashCommandBuilder().setName('serverinfo').setDescription('View Discord server information.'),
+  new SlashCommandBuilder()
+    .setName('serverinfo')
+    .setDescription('View Discord server information.'),
 
   new SlashCommandBuilder()
     .setName('8ball')
     .setDescription('Ask the magic 8 ball.')
-    .addStringOption(o => o.setName('question').setDescription('Your question').setRequired(true)),
+    .addStringOption(o =>
+      o.setName('question').setDescription('Your question').setRequired(true)
+    ),
 
-  new SlashCommandBuilder().setName('coinflip').setDescription('Flip a coin.'),
+  new SlashCommandBuilder()
+    .setName('coinflip')
+    .setDescription('Flip a coin.'),
 
   new SlashCommandBuilder()
     .setName('roll')
     .setDescription('Roll a dice.')
     .addIntegerOption(o =>
-      o.setName('sides').setDescription('Number of sides').setMinValue(2).setMaxValue(100)
+      o.setName('sides')
+        .setDescription('Number of sides')
+        .setMinValue(2)
+        .setMaxValue(100)
     ),
 
   new SlashCommandBuilder()
     .setName('promote')
     .setDescription('Issue a promotion announcement.')
-    .addUserOption(o => o.setName('user').setDescription('Member promoted').setRequired(true))
-    .addStringOption(o => o.setName('rank').setDescription('New rank').setRequired(true))
-    .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member promoted').setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('rank').setDescription('New rank').setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('reason').setDescription('Reason').setRequired(true)
+    ),
 
   new SlashCommandBuilder()
     .setName('infraction')
     .setDescription('Issue an employee infraction.')
-    .addUserOption(o => o.setName('user').setDescription('Member').setRequired(true))
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member').setRequired(true)
+    )
     .addStringOption(o =>
       o.setName('type')
         .setDescription('Infraction type')
@@ -684,7 +767,9 @@ const commands = [
           { name: 'Termination', value: 'Termination' }
         )
     )
-    .addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(true)),
+    .addStringOption(o =>
+      o.setName('reason').setDescription('Reason').setRequired(true)
+    ),
 ];
 
 // ==========================================
@@ -717,6 +802,7 @@ client.on('messageCreate', async message => {
   try {
     if (content === `${PREFIX}verifypanel`) {
       if (!isStaff(message.member)) return;
+
       await sendVerificationPanel(message.channel);
       await message.delete().catch(() => {});
       return;
@@ -724,6 +810,7 @@ client.on('messageCreate', async message => {
 
     if (content === `${PREFIX}sessionpanel`) {
       if (!isStaff(message.member)) return;
+
       await sendSessionPanel(message.channel);
       await message.delete().catch(() => {});
       return;
@@ -731,6 +818,7 @@ client.on('messageCreate', async message => {
 
     if (content === `${PREFIX}ticketpanel`) {
       if (!isStaff(message.member)) return;
+
       await sendTicketPanel(message.channel);
       await message.delete().catch(() => {});
       return;
@@ -738,6 +826,7 @@ client.on('messageCreate', async message => {
 
     if (content === `${PREFIX}prtypanel`) {
       if (!isStaff(message.member)) return;
+
       await sendPriorityPanel(message.channel);
       await message.delete().catch(() => {});
       return;
@@ -761,7 +850,9 @@ client.on('messageCreate', async message => {
   } catch (error) {
     console.error('Prefix command error:', error);
 
-    await message.channel.send('An error occurred while running that command.').catch(() => {});
+    await message.channel
+      .send('An error occurred while running that command.')
+      .catch(() => {});
   }
 });
 
@@ -780,10 +871,17 @@ client.on('interactionCreate', async interaction => {
       }
 
       if (interaction.customId === 'ticket_close') {
-        const ownerId = interaction.channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
+        const ownerId = interaction.channel.topic
+          ?.match(/Ticket owner: (\d+)/)?.[1];
 
-        if (interaction.user.id !== ownerId && !isStaff(interaction.member)) {
-          return replyV2(interaction, errorMessage('You cannot close this ticket.'));
+        if (
+          interaction.user.id !== ownerId &&
+          !isStaff(interaction.member)
+        ) {
+          return replyV2(
+            interaction,
+            errorMessage('You cannot close this ticket.')
+          );
         }
 
         if (ownerId) {
@@ -814,9 +912,11 @@ client.on('interactionCreate', async interaction => {
         }
 
         const approved = interaction.customId.startsWith('priority_approve_');
-        const prefix = approved ? 'priority_approve_' : 'priority_deny_';
-        const userId = interaction.customId.slice(prefix.length);
+        const prefix = approved
+          ? 'priority_approve_'
+          : 'priority_deny_';
 
+        const userId = interaction.customId.slice(prefix.length);
         const requestUser = await client.users.fetch(userId).catch(() => null);
 
         if (requestUser) {
@@ -844,7 +944,10 @@ client.on('interactionCreate', async interaction => {
           [disabledRow]
         );
 
-        await interaction.update({ components: [updatedContainer] });
+        await interaction.update({
+          components: [updatedContainer],
+        });
+
         return;
       }
     }
@@ -864,7 +967,10 @@ client.on('interactionCreate', async interaction => {
           .catch(() => null);
 
         if (!channel || !channel.isTextBased()) {
-          return replyV2(interaction, errorMessage('Priority request channel is not configured.'));
+          return replyV2(
+            interaction,
+            errorMessage('Priority request channel is not configured.')
+          );
         }
 
         const buttons = new ActionRowBuilder().addComponents(
@@ -890,7 +996,11 @@ client.on('interactionCreate', async interaction => {
           allowedMentions: { parse: [] },
         });
 
-        await replyV2(interaction, successMessage('Your priority request has been submitted.'));
+        await replyV2(
+          interaction,
+          successMessage('Your priority request has been submitted.')
+        );
+
         return;
       }
     }
@@ -910,24 +1020,35 @@ client.on('interactionCreate', async interaction => {
       'infraction',
     ];
 
-    if (staffCommands.includes(command) && !isStaff(interaction.member)) {
-      return replyV2(interaction, errorMessage('You do not have permission to use this command.'));
+    if (
+      staffCommands.includes(command) &&
+      !isStaff(interaction.member)
+    ) {
+      return replyV2(
+        interaction,
+        errorMessage('You do not have permission to use this command.')
+      );
     }
 
     if (command === 'ping') {
       return replyV2(
         interaction,
-        createPanel('Pong!', `**API Latency:** ${client.ws.ping}ms`, '')
+        createPanel('Pong!', `**API Latency:** ${client.ws.ping}ms`)
       );
     }
 
     if (command === 'kick') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
 
       if (!member || !member.kickable) {
-        return replyV2(interaction, errorMessage('I cannot kick this member.'));
+        return replyV2(
+          interaction,
+          errorMessage('I cannot kick this member.')
+        );
       }
 
       await member.kick(reason);
@@ -941,10 +1062,15 @@ client.on('interactionCreate', async interaction => {
     if (command === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
 
       if (member && !member.bannable) {
-        return replyV2(interaction, errorMessage('I cannot ban this member.'));
+        return replyV2(
+          interaction,
+          errorMessage('I cannot ban this member.')
+        );
       }
 
       await interaction.guild.members.ban(user.id, { reason });
@@ -959,10 +1085,15 @@ client.on('interactionCreate', async interaction => {
       const user = interaction.options.getUser('user');
       const minutes = interaction.options.getInteger('minutes');
       const reason = interaction.options.getString('reason');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
 
       if (!member || !member.moderatable) {
-        return replyV2(interaction, errorMessage('I cannot timeout this member.'));
+        return replyV2(
+          interaction,
+          errorMessage('I cannot timeout this member.')
+        );
       }
 
       await member.timeout(minutes * 60 * 1000, reason);
@@ -998,18 +1129,23 @@ client.on('interactionCreate', async interaction => {
     if (command === 'clear') {
       const amount = interaction.options.getInteger('amount');
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await interaction.deferReply({
+        flags: MessageFlags.Ephemeral | V2,
+      });
 
       const deleted = await interaction.channel.bulkDelete(amount, true);
 
-      return interaction.editReply({
-        content: `Deleted **${deleted.size} messages**.`,
-      });
+      return replyV2(
+        interaction,
+        successMessage(`Deleted **${deleted.size} messages**.`)
+      );
     }
 
     if (command === 'userinfo') {
       const user = interaction.options.getUser('user') || interaction.user;
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
 
       const container = createPanel(
         'User Information',
@@ -1017,9 +1153,10 @@ client.on('interactionCreate', async interaction => {
           `**User ID:** ${user.id}\n` +
           `**Account Created:** <t:${Math.floor(user.createdTimestamp / 1000)}:F>\n` +
           `**Joined Server:** ${
-            member ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:F>` : 'Not a member'
-          }`,
-        ''
+            member
+              ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:F>`
+              : 'Not a member'
+          }`
       );
 
       return replyV2(interaction, container);
@@ -1030,8 +1167,7 @@ client.on('interactionCreate', async interaction => {
 
       const container = createPanel(
         'Avatar',
-        `[Open full-size avatar](${user.displayAvatarURL({ size: 1024 })})`,
-        ''
+        `[Open full-size avatar](${user.displayAvatarURL({ size: 1024 })})`
       );
 
       return replyV2(interaction, container);
@@ -1047,8 +1183,7 @@ client.on('interactionCreate', async interaction => {
           `**Name:** ${guild.name}\n` +
             `**Members:** ${guild.memberCount}\n` +
             `**Created:** <t:${Math.floor(guild.createdTimestamp / 1000)}:F>\n` +
-            `**Owner:** <@${guild.ownerId}>`,
-          ''
+            `**Owner:** <@${guild.ownerId}>`
         )
       );
     }
@@ -1070,8 +1205,7 @@ client.on('interactionCreate', async interaction => {
         interaction,
         createPanel(
           'Magic 8 Ball',
-          `**Question:** ${interaction.options.getString('question')}\n\n**Answer:** ${answer}`,
-          ''
+          `**Question:** ${interaction.options.getString('question')}\n\n**Answer:** ${answer}`
         )
       );
     }
@@ -1081,7 +1215,7 @@ client.on('interactionCreate', async interaction => {
 
       return replyV2(
         interaction,
-        createPanel('Coin Flip', `The result is **${result}**!`, '')
+        createPanel('Coin Flip', `The result is **${result}**!`)
       );
     }
 
@@ -1091,7 +1225,7 @@ client.on('interactionCreate', async interaction => {
 
       return replyV2(
         interaction,
-        createPanel('Dice Roll', `You rolled **${result}** (1-${sides}).`, '')
+        createPanel('Dice Roll', `You rolled **${result}** (1-${sides}).`)
       );
     }
 
@@ -1121,12 +1255,18 @@ client.on('interactionCreate', async interaction => {
         .catch(() => null);
 
       if (!channel || !channel.isTextBased()) {
-        return replyV2(interaction, errorMessage('Promotion channel is not configured.'));
+        return replyV2(
+          interaction,
+          errorMessage('Promotion channel is not configured.')
+        );
       }
 
       await channel.send(v2Options(container));
 
-      return replyV2(interaction, successMessage('Promotion announcement published.'));
+      return replyV2(
+        interaction,
+        successMessage('Promotion announcement published.')
+      );
     }
 
     if (command === 'infraction') {
@@ -1158,7 +1298,10 @@ client.on('interactionCreate', async interaction => {
         .catch(() => null);
 
       if (!channel || !channel.isTextBased()) {
-        return replyV2(interaction, errorMessage('Infraction channel is not configured.'));
+        return replyV2(
+          interaction,
+          errorMessage('Infraction channel is not configured.')
+        );
       }
 
       await channel.send(v2Options(container));
@@ -1216,7 +1359,6 @@ client.once('clientReady', async () => {
     console.error('Command registration failed:', error);
   }
 
-  // Refresh tracked session panels every 30 seconds.
   setInterval(() => {
     refreshAllSessionPanels().catch(error => {
       console.error('Automatic session refresh error:', error);
@@ -1241,7 +1383,7 @@ process.on('uncaughtException', error => {
 // ==========================================
 
 if (!E.DISCORD_TOKEN || !E.CLIENT_ID) {
-  console.error('Missing DISCORD_TOKEN or CLIENT_ID in .env');
+  console.error('Missing DISCORD_TOKEN or CLIENT_ID in environment variables.');
   process.exit(1);
 }
 
